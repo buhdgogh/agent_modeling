@@ -1,0 +1,2 @@
+# Optional Langfuse SDK using the current observation and score APIs.
+langfuse==5.2.0

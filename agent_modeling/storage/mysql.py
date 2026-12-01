@@ -33,6 +33,7 @@ class MySQLSessionStore:
             'port': os.getenv("DB_PORT", "3306"),
             'database': os.getenv("DB_NAME", "agent_chat_db"),
             'raise_on_warnings': True,
+            'connection_timeout': int(os.getenv("DB_CONNECT_TIMEOUT", "5")),
             'auth_plugin': 'mysql_native_password'  # 🚀 修复：强制指定认证插件，解决 2059 already loaded 报错
         }
 

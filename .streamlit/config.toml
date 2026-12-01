@@ -1,0 +1,3 @@
+[server]
+# Generated files and vendored model trees do not need hot-reload watchers.
+folderWatchBlacklist = ["runtime", "tmp", "outputs", "output", "PEACE/dependencies", ".git"]

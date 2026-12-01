@@ -2,7 +2,7 @@ import os
 import time
 import hashlib
 import logging
-import numpy as np
+from importlib.util import find_spec
 import streamlit as st
 import streamlit.components.v1 as components
 import html
@@ -18,6 +18,7 @@ from agent_modeling.documents.parser import DOCUMENT_SUFFIXES
 from agent_modeling.documents.parser import parse_document
 from agent_modeling.errors import AgentExecutionError, ConfigurationError, public_error_message, error_code
 from agent_modeling.execution import launch_job, get_job, forget_job, summarize_events
+from agent_modeling.startup import LazyEngine
 
 logger = logging.getLogger(__name__)
 
@@ -27,17 +28,9 @@ Image.MAX_IMAGE_PIXELS = None
 os.environ["FOR_DISABLE_CONSOLE_CTRL_HANDLER"] = "1"
 
 # === Lazy imports for heavy modules (loaded only when needed) ===
-_MasterAgent = None
 _SessionStore = None
 _cv2 = None
 _pandas = None
-
-def _get_MasterAgent():
-    global _MasterAgent
-    if _MasterAgent is None:
-        from agent_modeling.orchestrator import MasterAgent as MA
-        _MasterAgent = MA
-    return _MasterAgent
 
 def _get_session_store():
     global _SessionStore
@@ -102,6 +95,8 @@ def render_text_extraction_result(info, key):
 
 
 def render_execution_details(result, key):
+    if result.get("langfuse_trace_url"):
+        st.link_button("在 Langfuse 查看调用链与评测", result["langfuse_trace_url"])
     pipeline = result.get("pipeline") or {}
     checks = (result.get("final_boreholes") or {}).get("fusion_validation") or []
     review = pipeline.get("semantic_review") or (checks[-1].get("semantic_review") if checks else None)
@@ -327,12 +322,7 @@ def render_task_controls(session_id):
             st.rerun()
 
 # === 启动流程 ===
-try:
-    from streamlit_image_coordinates import streamlit_image_coordinates
-
-    HAS_INTERACTIVE = True
-except ImportError:
-    HAS_INTERACTIVE = False
+HAS_INTERACTIVE = find_spec("streamlit_image_coordinates") is not None
 
 load_settings()
 
@@ -342,9 +332,14 @@ configure_tracing()
 st.set_page_config(page_title="基于多智能体的三维地质建模钻孔数据生成", page_icon="🌍", layout="wide", initial_sidebar_state="expanded")
 
 try:
-    DB = _get_session_store()
-    db = DB()
-    if not db.check_connection(): st.error("⚠️ 数据库连接失败。"); st.stop()
+    if "session_store" not in st.session_state:
+        st.session_state.session_store = _get_session_store()()
+    db = st.session_state.session_store
+    if time.monotonic() - st.session_state.get("database_checked_at", float("-inf")) > 30:
+        if not db.check_connection():
+            st.error("⚠️ 数据库连接失败。")
+            st.stop()
+        st.session_state.database_checked_at = time.monotonic()
 except Exception:
     logger.exception("Database initialization failed")
     st.error("数据库初始化错误")
@@ -364,12 +359,6 @@ if "pending_prompt" not in st.session_state: st.session_state.pending_prompt = N
 
 if "app_initialized" not in st.session_state:
     st.session_state.app_initialized = True
-    try:
-        initial_sessions = db.get_all_sessions()
-        if initial_sessions:
-            st.session_state.current_session_id = initial_sessions[0]['id']
-    except Exception:
-        logger.exception("Failed to restore the initial session")
 
 # === UI theme: professional geological workspace ===
 st.markdown("""
@@ -536,6 +525,7 @@ def build_langchain_history(history, max_messages=20):
 
 
 def highlight_contour_on_image(image_path, contour, color=(0, 0, 255), thickness=5):
+    import numpy as np
     if not os.path.exists(image_path): return None
     cv2 = _get_cv2()
     img_bgr = cv2.imdecode(np.fromfile(image_path, dtype=np.uint8), cv2.IMREAD_COLOR)
@@ -570,6 +560,7 @@ def show_geo_viewer_modal(image_path, legends, unique_key):
             st.error("无法加载图片")
             return
 
+        from streamlit_image_coordinates import streamlit_image_coordinates
         coords = streamlit_image_coordinates(image_path, width=DISPLAY_WIDTH, key=f"modal_coords_{unique_key}")
 
         if coords:
@@ -1092,12 +1083,18 @@ def render_analysis_result(decision, result_state, image_path=None, msg_id=None)
 # 扁平化、现代化的侧边栏配置与上传区
 # ==========================================
 try:
-    db.delete_empty_sessions(exclude_session_id=st.session_state.current_session_id)
+    if "sessions_cleaned_at" not in st.session_state:
+        st.session_state.sessions_cleaned_at = time.monotonic()
+    if time.monotonic() - st.session_state.get("sessions_cleaned_at", float("-inf")) > 60:
+        db.delete_empty_sessions(exclude_session_id=st.session_state.current_session_id)
+        st.session_state.sessions_cleaned_at = time.monotonic()
 except Exception:
     logger.exception("Failed to clean empty sessions")
 
 _all_sessions = db.get_all_sessions()
 _valid_ids = [s['id'] for s in _all_sessions]
+if st.session_state.current_session_id is None and _valid_ids:
+    st.session_state.current_session_id = _valid_ids[0]
 if st.session_state.current_session_id is not None and st.session_state.current_session_id not in _valid_ids:
     st.session_state.current_session_id = _valid_ids[0] if _valid_ids else None
 
@@ -1111,7 +1108,7 @@ if st.session_state.current_session_id is None:
 
 cur_sid = st.session_state.current_session_id
 msgs = db.get_history(cur_sid) if cur_sid is not None else []
-display_sessions = db.get_all_sessions()
+display_sessions = _all_sessions
 
 with st.sidebar:
     st.markdown("""
@@ -1183,9 +1180,7 @@ with st.sidebar:
         if st.session_state.master_agent is None or st.session_state.current_model != selected_model:
             st.session_state.current_model = selected_model
             try:
-                MA = _get_MasterAgent()
-                st.session_state.master_agent = MA(api_key=ENV_API_KEY, model_name=selected_model)
-                st.toast(f"计算引擎已成功切换至: {selected_model}", icon="🔄")
+                st.session_state.master_agent = LazyEngine(api_key=ENV_API_KEY, model_name=selected_model)
             except Exception as exc:
                 wrapped = ConfigurationError("Agent engine initialization failed", details=str(exc))
                 logger.exception("Agent engine initialization failed: model=%s", selected_model)

@@ -326,7 +326,8 @@ def generate_fusion_csv(llm, prompt, previous, issues):
                     "formation_code必须按确定的层序从1递增，厚度缺失可用已声明的30米默认值。"
                     "禁止为通过检查添加虚构地层或任意改写有来源的厚度。\n错误："
                     + json.dumps(issues, ensure_ascii=False) + "\n上次输出：\n" + previous)
-    response = llm.invoke([HumanMessage(content=prompt + feedback)])
+    response = invoke_model(llm, [HumanMessage(content=prompt + feedback)], name="fusion_csv",
+                            model_name=str(getattr(llm, "model_name", "")))
     return response_to_csv(response.content if response else "")
 
 

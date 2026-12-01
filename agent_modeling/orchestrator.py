@@ -91,14 +91,6 @@ def _estimate_confidence(value: Any) -> Optional[float]:
     visit(value)
     return round(sum(values) / len(values), 4) if values else None
 
-try:
-    from agent_modeling.agents.text import TextExtractionAgent
-    from agent_modeling.agents.knowledge_graph import KnowledgeGraphAgent
-    from agent_modeling.agents.image import ImageAnalysisAgent
-    from agent_modeling.boreholes import BoreholeGenerator
-except ImportError:
-    logger.exception("Failed to import one or more specialist agents")
-    raise
 
 def S(s):
     """Safe strip."""
@@ -106,6 +98,8 @@ def S(s):
     return s.strip()
 
 class MasterState(TypedDict):
+    langfuse_trace_id: Optional[str]
+    langfuse_trace_url: Optional[str]
     document_paths: List[str]
     base_input_text: str
     sources_pinned: bool
@@ -147,6 +141,25 @@ class RoutingDecision(BaseModel):
     answer: str = ""
 
 class MasterAgent:
+    def __getattr__(self, name):
+        services = {
+            "text_info_bot": ("agent_modeling.agents.text", "TextExtractionAgent", self.__dict__.get("model_name")),
+            "kg_bot": ("agent_modeling.agents.knowledge_graph", "KnowledgeGraphAgent", self.__dict__.get("model_name")),
+            "image_bot": ("agent_modeling.agents.image", "ImageAnalysisAgent", "qwen-vl-max"),
+            "borehole_bot": ("agent_modeling.boreholes", "BoreholeGenerator", self.__dict__.get("model_name")),
+        }
+        if name not in services:
+            raise AttributeError(name)
+        from importlib import import_module
+        with self._specialist_lock:
+            if name not in self.__dict__:
+                module, symbol, model = services[name]
+                started = time.perf_counter()
+                service = getattr(import_module(module), symbol)(api_key=self.api_key, model_name=model)
+                setattr(self, name, service)
+                logger.info("Specialist %s initialized in %.3fs", name, time.perf_counter() - started)
+            return self.__dict__[name]
+
     def __init__(self, api_key: str, model_name: str = "qwen-max", *,
                  routing_mode: str = "dynamic", enable_backtracking: bool = True):
         if routing_mode not in {"dynamic", "fixed"}:
@@ -161,10 +174,8 @@ class MasterAgent:
         if not api_key:
             raise ConfigurationError("DASHSCOPE_API_KEY is missing")
 
-        self.text_info_bot = TextExtractionAgent(api_key=api_key, model_name=model_name)
-        self.kg_bot = KnowledgeGraphAgent(api_key=api_key, model_name=model_name)
-        self.image_bot = ImageAnalysisAgent(api_key=api_key, model_name="qwen-vl-max")
-        self.borehole_bot = BoreholeGenerator(api_key=api_key, model_name=model_name)
+        from threading import RLock
+        self._specialist_lock = RLock()
 
         self.router_llm = ChatTongyi(
             model=self.model_name, dashscope_api_key=api_key, temperature=0,
@@ -184,6 +195,8 @@ class MasterAgent:
         self.graph = self._build_graph()
 
     def _observed_node(self, name, handler):
+        from agent_modeling.telemetry import trace_node
+        @trace_node(name)
         @wraps(handler)
         def observed(state):
             context = current_execution()
@@ -309,8 +322,11 @@ class MasterAgent:
         model = "qwen-vl-max" if kind == "image" else self.model_name
         field = {"text": "final_text_info", "image": "final_image_analysis", "kg": "final_kg"}[kind]
         try:
+            if parallel and ((kind == "text" and not S(state.get("input_text")) and not state.get("parsed_documents"))
+                             or (kind == "image" and not state.get("image_path"))):
+                return {field: None, "node_statuses": {node: _node_status(started, "skipped", model=model)}}
             context = current_execution()
-            bot = {"text": self.text_info_bot, "image": self.image_bot, "kg": self.kg_bot}[kind]
+            bot = getattr(self, {"text": "text_info_bot", "image": "image_bot", "kg": "kg_bot"}[kind])
             if context:
                 with context.acquire(context.controls.agent_lock(bot)):
                     return self._invoke_specialist(state, kind, node, field, model, started)
@@ -1102,6 +1118,10 @@ class MasterAgent:
         return self._execute(initial, record, resume_command=Command(resume=response))
 
     def _execute(self, initial, record, *, resume_command=None):
+        from agent_modeling.telemetry import trace_workflow
+        return trace_workflow(self._execute_traced.__func__)(self, initial, record, resume_command=resume_command)
+
+    def _execute_traced(self, initial, record, *, resume_command=None):
         context = ExecutionContext(self.task_store, record["task_id"], record["version"])
         config = {"configurable": {"thread_id": f"{record['session_id']}:{record['task_id']}"},
                   "max_concurrency": context.controls.max_nodes}
@@ -1216,17 +1236,8 @@ class MasterAgent:
         return self.task_store.list(session_id)
 
     def get_task(self, task_id, *, session_id):
-        record = self.task_store.get(task_id, session_id)
-        # Older retries recorded identical open issues under per-version IDs.
-        # Keep their history in version artifacts/events, but show the latest copy once.
-        record["issues"] = list({(issue["stage"], issue["code"], issue.get("row_id"), issue.get("field"),
-                                issue["message"], issue["status"]): issue
-                               for issue in record.get("issues", [])}.values())
-        snapshot = record.get("snapshot")
-        if snapshot is not None:
-            snapshot["call_events"] = self.task_store.events(task_id)
-            snapshot["execution_metrics"] = summarize_events(snapshot["call_events"])
-        return record
+        from agent_modeling.execution import inspect_task
+        return inspect_task(self.task_store, task_id, session_id)
 
     def reset_thread(self, session_id: Any):
         if session_id is not None:

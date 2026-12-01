@@ -14,6 +14,7 @@ import time
 import uuid
 
 from agent_modeling.config import RUNTIME_ROOT
+from agent_modeling.telemetry import trace_generation, trace_tool
 from agent_modeling.models import ArtifactRecord, CallEvent, TaskRecord
 
 
@@ -98,10 +99,11 @@ class TaskStore:
 
     def list(self, session_id):
         with self.connection() as db:
-            rows = db.execute("SELECT task_id FROM tasks WHERE session_id=? ORDER BY updated_at DESC", (str(session_id),)).fetchall()
+            rows = db.execute("SELECT status,version,payload FROM tasks WHERE session_id=? ORDER BY updated_at DESC", (str(session_id),)).fetchall()
         records = []
         for row in rows:
-            record = self.get(row[0], session_id)
+            record = json.loads(row[2])
+            record.update(status=row[0], version=row[1])
             record.pop("snapshot", None)
             records.append(record)
         return records
@@ -257,6 +259,19 @@ class ExecutionContext:
                                  int(outgoing) * price["output_per_million"]) / 1_000_000
 
 
+def inspect_task(store, task_id, session_id):
+    """Read review state without importing or initializing the agent engine."""
+    record = store.get(task_id, session_id)
+    record["issues"] = list({(issue["stage"], issue["code"], issue.get("row_id"), issue.get("field"),
+                            issue["message"], issue["status"]): issue
+                           for issue in record.get("issues", [])}.values())
+    snapshot = record.get("snapshot")
+    if snapshot is not None:
+        snapshot["call_events"] = store.events(task_id)
+        snapshot["execution_metrics"] = summarize_events(snapshot["call_events"])
+    return record
+
+
 def check_cancelled():
     context = current_execution()
     if context:
@@ -287,6 +302,7 @@ def invoke_model(model, inputs, *, name="model", model_name=""):
                 time.sleep(0.1)
 
 
+@trace_generation
 def _invoke_model_once(model, inputs, *, name, model_name, attempt, operation_id):
     context = current_execution()
     if context is None:
@@ -313,9 +329,12 @@ def _invoke_model_once(model, inputs, *, name, model_name, attempt, operation_id
             response = model.invoke(inputs, config={"callbacks": [UsageCallback()]})
             if event["input_tokens"] is None:
                 context.usage(event, response)
+            from agent_modeling.telemetry import record_usage
+            record_usage(event)
             return response
 
 
+@trace_tool
 def invoke_tool(tool, arguments, name):
     context = current_execution()
     if context is None:
