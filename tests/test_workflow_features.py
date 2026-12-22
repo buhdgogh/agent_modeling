@@ -157,6 +157,7 @@ class ExecutionTests(unittest.TestCase):
         self.assertAlmostEqual(finals[1]["cost"], 0.0004)
         metrics = execution.summarize_events(events)
         self.assertEqual(metrics["model_calls"], 2)
+        self.assertEqual(metrics["model_retries"], 1)
         self.assertEqual(metrics["input_tokens"], 100)
         self.assertIsNone(metrics["total_cost"])
         self.assertGreater(metrics["wall_duration_ms"], 0)
@@ -995,7 +996,7 @@ class NativeConfirmationUITests(unittest.TestCase):
         source = Path(__file__).resolve().parents[1] / 'agent_modeling' / 'interface.py'
         tree = ast.parse(source.read_text(encoding='utf-8'))
         tree.body = [node for node in tree.body if isinstance(node, ast.FunctionDef)
-                     and node.name == 'render_native_confirmation']
+                     and node.name in {'render_native_confirmation', 'resume_task_in_background'}]
         state = SimpleNamespace(is_processing=False, active_task=None, pending_prompt=None)
         st = Mock(session_state=state)
         st.form.return_value = nullcontext()

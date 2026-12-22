@@ -1,3 +1,11 @@
 [server]
 # Generated files and vendored model trees do not need hot-reload watchers.
-folderWatchBlacklist = ["runtime", "tmp", "outputs", "output", "PEACE/dependencies", ".git"]
+folderWatchBlacklist = ["runtime", "tmp", "research_figures", "PEACE/dependencies", ".git"]
+
+[theme]
+base = "light"
+primaryColor = "#14584b"
+backgroundColor = "#f6f7f2"
+secondaryBackgroundColor = "#eaf0ec"
+textColor = "#182e2a"
+font = "sans serif"

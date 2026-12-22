@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """Route specialist agents and the fusion workflow through explicit graph nodes."""
 
-import os, re, time, json, sqlite3, logging
+import os, time, json, sqlite3, logging
 import csv
 import io
 import uuid
@@ -33,7 +33,7 @@ from agent_modeling.models import IssueRecord, EvidenceRef
 from agent_modeling.documents.parser import parse_document
 from agent_modeling.execution import (
     TaskStore, ExecutionContext, ExecutionCancelled, current_execution, invoke_model,
-    plain, artifact, summarize_events, cancel_job, controller, snapshot_inputs, file_sha256,
+    plain, artifact, summarize_events, controller, snapshot_inputs, file_sha256,
 )
 from agent_modeling.errors import (
     AgentModelingError,
@@ -258,14 +258,18 @@ class MasterAgent:
                           "document_count": len(state.get("parsed_documents") or []),
                           "task": instruction}
                 messages.append(HumanMessage(content=json.dumps(inputs, ensure_ascii=False)))
+                from pydantic import ValidationError
+                from agent_modeling.model_output import strip_json_wrapper
                 for attempts in range(3):
                     try:
                         response = invoke_model(self.router_llm, messages, name="router", model_name=self.model_name)
-                        content = re.sub(r"<think>.*?</think>", "", S(response.content), flags=re.DOTALL).strip()
-                        content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content)
+                    except Exception as exc:
+                        raise ModelInvocationError("Router model invocation failed") from exc
+                    try:
+                        content = strip_json_wrapper(S(response.content), case_sensitive=True)
                         decision = RoutingDecision.model_validate_json(content)
                         break
-                    except Exception as exc:
+                    except ValidationError as exc:
                         if attempts == 2:
                             raise ModelInvocationError("Router decision failed", details=str(exc)) from exc
                         messages.append(HumanMessage(content="输出无法通过校验，请严格返回规定的JSON对象。"))
@@ -329,35 +333,31 @@ class MasterAgent:
             bot = getattr(self, {"text": "text_info_bot", "image": "image_bot", "kg": "kg_bot"}[kind])
             if context:
                 with context.acquire(context.controls.agent_lock(bot)):
-                    return self._invoke_specialist(state, kind, node, field, model, started)
-            return self._invoke_specialist(state, kind, node, field, model, started)
+                    return self._invoke_specialist(bot, state, kind, node, field, model, started)
+            return self._invoke_specialist(bot, state, kind, node, field, model, started)
         except Exception as exc:
             return {field: None, **self._failure(node, started, exc, model=model)}
 
-    def _invoke_specialist(self, state, kind, node, field, model, started):
+    def _invoke_specialist(self, bot, state, kind, node, field, model, started):
         parallel = state.get("task_type") == "fusion_borehole"
         if kind == "text":
-            if parallel and not S(state.get("input_text")) and not state.get("parsed_documents"):
-                return {field: None, "node_statuses": {node: _node_status(started, "skipped", model=model)}}
-            result = self.text_info_bot.run(
+            result = bot.run(
                 state.get("input_text", ""), instruction=state.get("user_instruction", ""),
                 documents=state.get("parsed_documents") or [],
             ) or {}
             data = result.get("extraction")
         elif kind == "image":
             path = state.get("image_path", "")
-            if parallel and not path:
-                return {field: None, "node_statuses": {node: _node_status(started, "skipped", model=model)}}
             if not path or not os.path.isfile(path):
                 raise FileValidationError("Image file does not exist", details=path)
             instruction = ("完整解析地质图件，识别图例并分割地图区域" if parallel
                            else state.get("user_instruction", ""))
-            result = self.image_bot.run(
+            result = bot.run(
                 path, instruction, output_dir=os.path.join(state["workspace_dir"], "image_analysis")
             ) or {}
             data = result.get("analysis")
         else:
-            result = self.kg_bot.run(state.get("input_text", "")) or {}
+            result = bot.run(state.get("input_text", "")) or {}
             data = result.get("kg_data")
         if data is None:
             raise AgentExecutionError("Specialist returned no result")
@@ -1229,8 +1229,8 @@ class MasterAgent:
         return result
 
     def cancel(self, task_id, *, session_id):
-        background_cancelled = cancel_job(task_id, session_id)
-        return self.task_store.cancel(task_id, session_id) or background_cancelled
+        from agent_modeling.execution import request_task_cancellation
+        return request_task_cancellation(self.task_store, task_id, session_id)
 
     def list_tasks(self, session_id):
         return self.task_store.list(session_id)

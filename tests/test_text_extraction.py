@@ -171,6 +171,20 @@ class TextAgentLoopTests(unittest.TestCase):
         _, trace = agent._gather_context("甲", "", ReportLibrary("甲"), 0)
         self.assertEqual(trace[-1]["status"], "limit_reached")
 
+    def test_duplicate_read_only_call_reuses_visible_evidence(self):
+        agent = self.make_agent([
+            self.call("search_reports", {"query": "厚度", "limit": 1}, "first"),
+            self.call("search_reports", {"limit": 1, "query": "厚度"}, "second"),
+            Message(content="停止", tool_calls=[]),
+        ])
+        library = ReportLibrary("厚度20米")
+        with patch.object(library, "search_reports", wraps=library.search_reports) as search:
+            messages, trace = agent._gather_context("厚度20米", "", library, 0)
+        search.assert_called_once_with(query="厚度", limit=1)
+        self.assertEqual([item["status"] for item in trace], ["success", "reused"])
+        self.assertEqual(messages[-2].tool_call_id, "second")
+        self.assertIn("厚度20米", trace[0]["observation"])
+
     def test_large_dictionary_observation_is_bounded(self):
         library = ReportLibrary("正文")
         library.dictionary = [{"name": "甲", "description": "说明" * 5000}]

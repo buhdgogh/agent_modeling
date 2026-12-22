@@ -286,9 +286,11 @@ class MasterGraphTests(unittest.TestCase):
             dict(task_type='chat', reason='问答', answer='你好')))
         self.assertEqual(self.run_task('')['final_response'], '你好')
         self.master.router_llm.invoke.side_effect = RuntimeError('offline')
+        self.master.router_llm.invoke.reset_mock()
         result = self.run_task('')
         self.assertEqual(result['errors'][0]['code'], 'MODEL_INVOCATION_ERROR')
-        self.assertEqual(result['node_statuses']['decider']['retry_count'], 2)
+        self.assertEqual(result['node_statuses']['decider']['retry_count'], 0)
+        self.master.router_llm.invoke.assert_called_once()
         self.master.text_info_bot.run.assert_not_called()
 
     def test_checkpoint_compaction_and_next_turn_reset(self):

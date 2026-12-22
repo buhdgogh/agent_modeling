@@ -14,6 +14,7 @@ import time
 import uuid
 
 from agent_modeling.config import RUNTIME_ROOT
+from agent_modeling.middleware import retry_model_call
 from agent_modeling.telemetry import trace_generation, trace_tool
 from agent_modeling.models import ArtifactRecord, CallEvent, TaskRecord
 
@@ -288,18 +289,11 @@ def submit(executor, function, *args):
 
 
 def invoke_model(model, inputs, *, name="model", model_name=""):
-    operation_id = uuid.uuid4().hex
-    for attempt in range(1, 4):
-        try:
-            return _invoke_model_once(model, inputs, name=name, model_name=model_name, attempt=attempt, operation_id=operation_id)
-        except Exception as exc:
-            status = getattr(exc, "status_code", None)
-            transient = isinstance(exc, (TimeoutError, ConnectionError)) or status in {408, 429, 500, 502, 503, 504}
-            if not transient or attempt == 3:
-                raise
-            for _ in range(attempt * 5):
-                check_cancelled()
-                time.sleep(0.1)
+    def invoke(attempt, operation_id):
+        return _invoke_model_once(model, inputs, name=name, model_name=model_name,
+                                  attempt=attempt, operation_id=operation_id)
+
+    return retry_model_call(invoke, check_cancelled)
 
 
 @trace_generation
@@ -351,7 +345,8 @@ def summarize_events(events):
     priced = [event for event in models if event.get("cost") is not None]
     currencies = {event["currency"] for event in priced}
     complete = len(priced) == len(models) and len(currencies) <= 1
-    return {"model_calls": len(models), "node_calls": sum(e["kind"] == "node" for e in finished),
+    return {"model_calls": len(models), "model_retries": sum(e.get("attempt", 1) > 1 for e in models),
+            "node_calls": sum(e["kind"] == "node" for e in finished),
             "cost_scope": "model_token_estimate",
             "tool_calls": sum(e["kind"] == "tool" for e in finished),
             "wall_duration_ms": round(sum(e["duration_ms"] for e in runs), 2),
@@ -467,3 +462,9 @@ def cancel_job(task_id, session_id):
             return False
         _cancelled_jobs.add((task_id, job.task_version))
         return True
+
+
+def request_task_cancellation(store, task_id, session_id):
+    """Request cancellation in both the worker registry and durable task state."""
+    background_cancelled = cancel_job(task_id, session_id)
+    return store.cancel(task_id, session_id) or background_cancelled

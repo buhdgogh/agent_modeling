@@ -7,6 +7,8 @@ import math
 import time
 from collections import defaultdict
 
+from agent_modeling.model_output import strip_json_wrapper
+
 CSV_COLUMNS = ["part_code", "formation", "formation_code", "formation_age_1",
                "formation_age_code_1", "formation_age_2", "formation_age_code_2", "厚度"]
 
@@ -293,8 +295,7 @@ def build_fusion_prompt(legends, strata, profiles):
 def response_to_csv(raw):
     if not isinstance(raw, str):
         raise FusionOutputError("响应必须是JSON文本", str(raw))
-    content = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
-    content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content, flags=re.IGNORECASE).strip()
+    content = strip_json_wrapper(raw)
     try:
         payload = json.loads(content)
     except (ValueError, TypeError) as exc:
@@ -366,18 +367,14 @@ def supports(value, quote, field):
 
 
 def text_sources(documents, text):
+    from agent_modeling.documents.parser import plain_text_documents
+
     blocks = []
-    for document in documents or []:
+    for document in documents or plain_text_documents(text or ""):
         for block in document.get("blocks", []):
             blocks.append({"document_id": document.get("document_id", document.get("sha256", document.get("name", ""))),
                            "block_id": block.get("block_id", ""), "source": block.get("source", {}),
                            "quote": block.get("text", "")})
-    if not blocks and text:
-        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-        for index, paragraph in enumerate(re.split(r"\n\s*\n", text)):
-            if paragraph.strip():
-                blocks.append({"document_id": digest, "block_id": f"paragraph_{index}",
-                               "source": {"paragraph": index}, "quote": paragraph})
     return blocks
 
 
@@ -492,8 +489,7 @@ def generate_grounded_fusion(llm, prompt, previous, issues):
     feedback = "\n上轮输出：" + previous + "\n需修复问题：" + json.dumps(issues, ensure_ascii=False) if issues else ""
     response = invoke_model(llm, [HumanMessage(content=prompt + feedback)], name="fusion", model_name=str(llm.model_name))
     raw = response.content if response else ""
-    content = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
-    content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content, flags=re.I).strip()
+    content = strip_json_wrapper(raw)
     try:
         payload = json.loads(content)
         if not isinstance(payload, dict) or set(payload) != {"rows"} or not isinstance(payload["rows"], list):
@@ -616,8 +612,7 @@ def review_fusion_semantics(llm, rows, evidence, sources, constraints, *, model_
     raw = response.content if response else ""
     if not isinstance(raw, str):
         raise ValueError("语义复核必须返回JSON文本")
-    raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
-    raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I).strip()
+    raw = strip_json_wrapper(raw)
     result = SemanticReviewResult.model_validate_json(raw).model_dump()
     if (result["status"] == "passed") != (not result["findings"]):
         raise ValueError("语义复核状态与问题列表不一致")

@@ -1,6 +1,5 @@
 """Geological text extraction with request-local tools and structured output."""
 import os
-import re
 import json
 import time
 import concurrent.futures
@@ -21,12 +20,6 @@ from agent_modeling.fusion import ground_text_records, text_sources
 from agent_modeling.models import LLMExtraction, ProfileItem, StratumItem, TextInfoResult
 
 logger = logging.getLogger(__name__)
-
-try:
-    from langchain_text_splitters import RecursiveCharacterTextSplitter
-except ImportError:
-    from langchain.text_splitter import RecursiveCharacterTextSplitter
-
 
 # 每次任务的局部状态；业务输出模型定义在 models.py。
 class TextAgentState(TypedDict):
@@ -64,13 +57,15 @@ class TextExtractionAgent:
             self.structural_llm = self.llm
 
         # 设置动态重叠分块
-        self.splitter = RecursiveCharacterTextSplitter(chunk_size=6000, chunk_overlap=300)
         self.graph = self._build_graph()
 
     def _gather_context(self, chunk, instruction, library, chunk_index):
         """A bounded local agent loop; tool observations feed the next model call."""
+        from agent_modeling.middleware import ReadOnlyToolMemo
+
         tools = create_text_tools(library)
         tool_map = {item.name: item for item in tools}
+        observed_tools = ReadOnlyToolMemo()
         model = self.llm.bind_tools(tools)
         messages = [SystemMessage(content=(
             "你是地质文本资料分析Agent。针对当前片段，按需检索报告、读取章节、查询地层词典。"
@@ -94,6 +89,7 @@ class TextExtractionAgent:
             for call in calls:
                 name, arguments = call["name"], call.get("args", {})
                 status = "success"
+                memo_key = None
                 if calls_used >= 8:
                     result, status = {"error": "tool_budget_exhausted"}, "budget_exhausted"
                 elif name not in tool_map:
@@ -101,7 +97,12 @@ class TextExtractionAgent:
                 else:
                     calls_used += 1
                     try:
-                        result = invoke_tool(tool_map[name], arguments, name)
+                        memo_key = observed_tools.key(name, arguments)
+                        if observed_tools.contains(memo_key):
+                            result = {"status": "reused", "message": "相同查询的证据已在本轮对话中返回，请引用前面的结果。"}
+                            status = "reused"
+                        else:
+                            result = invoke_tool(tool_map[name], arguments, name)
                     except Exception:
                         logger.warning("Text tool %s failed", name, exc_info=True)
                         result, status = {"error": "invalid_arguments_or_tool_failure"}, "error"
@@ -111,6 +112,8 @@ class TextExtractionAgent:
                     observation = json.dumps({"error": "result_too_large",
                         "message": "请缩小查询范围"}, ensure_ascii=False)
                     status = "result_too_large"
+                if status == "success" and memo_key is not None and isinstance(result, dict) and "error" not in result:
+                    observed_tools.remember(memo_key)
                 observation_chars += len(observation)
                 messages.append(ToolMessage(content=observation, tool_call_id=call["id"]))
                 trace.append({"chunk": chunk_index + 1, "round": round_index + 1,
@@ -129,14 +132,21 @@ class TextExtractionAgent:
         library = ReportLibrary(full_text, state.get("reports"), self.dictionary_path,
                                 documents=state.get("documents"))
         if not full_text.strip() and library.reports:
-            full_text = "\n".join(library.reports.values())
+            full_text = ("\n".join(library.reports.values()) if state.get("documents") else
+                         "\n\n".join(f"--- {name} ---\n{report}" for name, report in library.reports.items()))
 
         if not full_text or not full_text.strip():
             return {"extraction": TextInfoResult(strata=[], profiles=[], source_text="")}
 
-        chunks = (build_extraction_units(state["documents"]) if state.get("documents")
-                  else self.splitter.split_text(full_text))
-        print(f">>> [TextExtractionAgent] 文本长度 {len(full_text)}，优化切分为 {len(chunks)} 个大片段进行并发处理...")
+        from agent_modeling.documents.chunking import estimate_tokens
+        from agent_modeling.documents.parser import plain_text_documents
+
+        documents = state.get("documents") or plain_text_documents(full_text)
+        # This is the source-text allowance; the surrounding prompts, schema,
+        # tool messages and model output have separate context costs.
+        source_budget = max(512, 6000 - estimate_tokens(instruction))
+        chunks = build_extraction_units(documents, max_tokens=source_budget)
+        logger.info("Text extraction prepared %d units (estimated source budget %d)", len(chunks), source_budget)
 
         all_strata = []
         all_profiles = []
@@ -233,18 +243,9 @@ class TextExtractionAgent:
                         fallback_sys = system_msg + "\n【格式严格要求】请直接输出纯JSON格式数据，绝不要输出Markdown标记或任何额外解释文字。\n" + json_template
                         raw_res = invoke_model(self.llm,
                             [SystemMessage(content=fallback_sys)] + evidence_messages, name="text.extract", model_name=self.model_name)
-                        content = raw_res.content
-
-                        # 洗脱 DeepSeek 的思维链 (<think>...</think>)
-                        content = re.sub(r'<think>.*?</think>', '', content, flags=re.DOTALL).strip()
-                        content = re.sub(r'^```json|^```|```$', '', content, flags=re.IGNORECASE | re.MULTILINE).strip()
-
-                        match = re.search(r"\{[\s\S]*\}", content)
-                        if match:
-                            data = json.loads(match.group())
-                            result = self._validate_extraction(data)
-                        else:
-                            raise ValueError("JSON not found in response.")
+                        from agent_modeling.model_output import extract_json_object
+                        data = extract_json_object(raw_res.content, missing_message="JSON not found in response.")
+                        result = self._validate_extraction(data)
 
                     if not result.strata and not result.profiles:
                         # A successful empty response must be confirmed, rather than
@@ -298,7 +299,7 @@ class TextExtractionAgent:
         final_strata = [s.model_dump() if hasattr(s, 'model_dump') else s.dict() for s in all_strata]
         final_profiles = [p.model_dump() if hasattr(p, 'model_dump') else p.dict() for p in all_profiles]
 
-        blocks = text_sources(state.get("documents"), full_text)
+        blocks = text_sources(documents, full_text)
         final_strata, _ = ground_text_records(final_strata, blocks, "stratum")
         final_profiles, _ = ground_text_records(final_profiles, blocks, "profile")
         all_tool_trace.sort(key=lambda entry: (entry["chunk"], entry.get("round", 999)))

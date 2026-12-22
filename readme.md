@@ -58,7 +58,7 @@ flowchart TD
 
 当前系统采用显式图节点编排：`MasterAgent` 的路由节点输出经过 Pydantic 校验的任务类型，条件边选择文本、图像、知识图谱节点或钻孔流程。各节点直接调用专业 Agent 的独立图，通过共享 State 交换业务结果；主控不再将子 Agent 注册为 LangChain Tool。`messages` 使用 `add_messages` Reducer，执行日志和错误追加合并，节点监控按节点名合并；图通过 SQLite `SqliteSaver` 持久化检查点，以`会话ID:任务ID`作为`thread_id`。各 Agent 运行在同一进程内。
 
-自动钻孔任务通过图的并行分支执行文本抽取和图像解析，等待两路完成后进入对齐与融合流程。校验节点先执行代码硬约束，再执行默认开启的 LLM 语义复核；允许自动修复时通过条件边返回融合节点，最多额外修复两次，无法修复的问题保存后等待用户处理。用户提供的 CSV 直接校验，不由模型重写。文本 Agent 内部可自主选择报告检索、章节读取和地层词典工具。每轮调用前，系统将当前 MySQL 会话最近的用户与助手消息转换为 LangChain 消息，作为路由上下文；专业 Agent 只接收映射后的任务输入，不自动共享彼此的完整工具对话。节点和状态流转说明见 [代码结构](docs/code-structure.md)。
+自动钻孔任务通过图的并行分支执行文本抽取和图像解析，等待两路完成后进入对齐与融合流程。校验节点先执行代码硬约束，再执行默认开启的 LLM 语义复核；允许自动修复时通过条件边返回融合节点，最多额外修复两次，无法修复的问题保存后等待用户处理。用户提供的 CSV 直接校验，不由模型重写。文本 Agent 内部可自主选择报告检索、章节读取和地层词典工具。每轮调用前，系统将当前 MySQL 会话最近的用户与助手消息转换为 LangChain 消息，作为路由上下文；专业 Agent 只接收映射后的任务输入，不自动共享彼此的完整工具对话。节点和状态流转说明见 [代码结构](docs/architecture.md)。
 
 每个任务先保存输入文件快照，再按需解析报告。融合字段引用原文块、图例或用户修正证据，程序检查引用、数值、单位、地层归属及明确的层序关系。融合任务的未解决问题连同中间结果保存为待复核任务；界面的“任务记录与复核”支持编辑配置、替换报告或图件、定向重试，沿用任务 ID 并生成新版本。独立文本抽取直接完成并展示结果，缺少直接原文证据仅作提示，不要求人工确认。
 
@@ -129,7 +129,7 @@ agent_modeling/
 |-- app.py                   # Streamlit 启动入口
 |-- agent_modeling/
 |   |-- agents/              # text.py、image.py、knowledge_graph.py
-|   |-- documents/           # parser.py：解析与分块；reports.py：资料库与工具
+|   |-- documents/           # 文档解析、分块、资料库与检索工具
 |   |-- storage/             # MySQL、Neo4j、工作区与状态保存
 |   |-- config.py            # 路径、配置和追踪
 |   |-- errors.py            # 异常与错误码
@@ -140,17 +140,19 @@ agent_modeling/
 |   |-- boreholes.py         # 虚拟钻孔空间计算
 |   `-- interface.py         # 页面、上传与展示
 |-- config/                  # 配置模板
-|-- database/                # SQL 表结构
+|-- database/                # MySQL 建表脚本
 |-- requirements/            # 可选依赖
 |-- tests/                   # 离线测试
 |-- docs/                    # 使用说明
+|-- scripts/                 # 开发辅助脚本
+|-- research_figures/        # 论文配图、构建脚本和相关素材
 |-- PEACE/                   # 第三方检测器与本地模型
 `-- runtime/                 # 会话、结果、缓存和 Checkpoint
 ```
 
-项目保留主应用及其运行依赖，已移除独立实验脚本、论文、截图和未被调用的 PEACE Copilot、地震、人口、土地覆盖与知识库模块。Ultralytics 内部存在交叉导入和模型加载依赖，因此保留完整依赖源码。许可证及第三方声明一并保留。
+论文配图集中保存在 `research_figures/`，应用运行不依赖这些文件。PEACE 检测器及其 Ultralytics 源码具有交叉导入和模型加载依赖，分别保留源码、许可证及第三方声明。
 
-本地已有的 `api_key.env`、`runtime/` 会话数据和 `PEACE/models/` 模型权重用于实际运行，不纳入版本管理。`output/`、`temp/` 等输出目录会由程序按需自动创建。
+本地的 `api_key.env`、`runtime/` 会话数据和 `PEACE/models/` 模型权重用于实际运行，不纳入版本管理。调试和验证依赖通过需求文件安装，不将临时安装副本提交到仓库。
 
 ## 环境准备
 
@@ -202,11 +204,11 @@ Copy-Item config/api_key.env.example api_key.env
 
 MinerU 的额外依赖在 `requirements/documents.txt`。本地模式还需准备对应模型和运行环境；安装 SDK 并不表示解析模型已就绪。配置变化后重启应用，完整配置见 [配置模板](config/api_key.env.example) 和 [文档解析说明](docs/document-ingestion.md)。
 
-`database/schema.sql` 只负责创建数据表。请先创建与 `DB_NAME` 一致的数据库，再导入表结构。默认数据库名为 `agent_chat_db`：
+`database/mysql_schema.sql` 只负责创建数据表。请先创建与 `DB_NAME` 一致的数据库，再导入表结构。默认数据库名为 `agent_chat_db`：
 
 ```powershell
 mysql -u root -p -e "CREATE DATABASE IF NOT EXISTS agent_chat_db CHARACTER SET utf8mb4;"
-cmd /c "mysql -u root -p agent_chat_db < database/schema.sql"
+cmd /c "mysql -u root -p agent_chat_db < database/mysql_schema.sql"
 ```
 
 不要提交包含真实密钥或密码的 `api_key.env`。如果该文件曾被提交到 Git 或推送到远程仓库，仅从当前版本删除还不够，必须同时轮换其中的 API Key、数据库密码，并按团队协作情况决定是否清理 Git 历史。
@@ -281,4 +283,4 @@ python -m unittest discover -s tests -v
 原生中断与恢复测试。模型调用、MinerU 和视觉服务主要使用替身验证协议与失败处理；
 这些测试不代表真实 OCR、表格恢复和地质抽取准确率，实际部署仍需使用真实报告及图件联调。
 
-详细包职责与旧文件迁移关系见 [代码结构说明](docs/code-structure.md)；文档解析配置见 [文档解析说明](docs/document-ingestion.md)。
+详细包职责与旧文件迁移关系见 [代码结构说明](docs/architecture.md)；文档解析配置见 [文档解析说明](docs/document-ingestion.md)。

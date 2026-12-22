@@ -1,0 +1,127 @@
+:root {
+    --geo-ink: #182e2a;
+    --geo-muted: #53645f;
+    --geo-line: #d7dfd9;
+    --geo-soft: #eaf0ec;
+    --geo-green: #14584b;
+    --geo-paper: #f6f7f2;
+}
+
+[data-testid="stMainBlockContainer"] {
+    max-width: 1080px;
+    padding-top: 2.4rem;
+    padding-bottom: 3rem;
+}
+[data-testid="stSidebar"] { border-right: 1px solid var(--geo-line); }
+[data-testid="stSidebar"] hr { margin: .6rem 0; border-color: var(--geo-line); }
+[data-testid="stSidebar"] button { border-radius: 8px; }
+[data-testid="stSidebar"] button[kind="tertiary"] { justify-content: flex-start; }
+[data-testid="stSidebar"] button p { overflow-wrap: anywhere; }
+.sidebar-brand {
+    display: flex;
+    align-items: center;
+    gap: .7rem;
+    margin: .25rem 0 .7rem;
+}
+.brand-mark {
+    width: 38px;
+    height: 38px;
+    display: grid;
+    place-items: center;
+    border-radius: 9px;
+    background: var(--geo-green);
+    color: white;
+    font-size: 1.4rem;
+}
+.brand-name { color: var(--geo-ink); font-weight: 750; }
+.brand-subtitle { color: var(--geo-muted); font-size: .76rem; }
+
+.workspace-hero {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 1rem;
+    min-height: 145px;
+    padding: 1.5rem 1.7rem;
+    color: #f4f7ef;
+    background:
+        linear-gradient(105deg, #14312d 28%, transparent 85%),
+        repeating-radial-gradient(ellipse at 95% 120%, #1d4940 0 16px, #396255 17px 18px, #1d4940 19px 30px);
+    border-radius: 16px;
+}
+.workspace-hero .workspace-eyebrow {
+    margin: 0 0 .5rem;
+    color: #c3d8c7;
+    font-size: .8rem;
+    letter-spacing: .1em;
+}
+.workspace-hero .workspace-title {
+    margin: 0;
+    padding: 0;
+    color: inherit;
+    font-size: clamp(1.4rem, 3.5vw, 2.4rem);
+    font-weight: 720;
+    line-height: 1.25;
+    overflow-wrap: anywhere;
+}
+.meta-pill {
+    flex-shrink: 0;
+    padding: .32rem .65rem;
+    border: 1px solid #7d9b8d;
+    border-radius: 6px;
+    background: #24463e;
+    color: #f4f7ef;
+    font-size: .78rem;
+}
+.st-key-task_starters button {
+    min-height: 3rem;
+    background: white;
+    border-color: var(--geo-line);
+    border-radius: 9px;
+    color: var(--geo-green);
+}
+.st-key-task_starters button:hover { background: var(--geo-soft); }
+
+[data-testid="stChatMessage"] {
+    background: white;
+    border: 1px solid var(--geo-line);
+    border-radius: 12px;
+    padding: .9rem 1rem;
+}
+[data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) { background: var(--geo-soft); }
+[data-testid="stExpander"] details {
+    background: white;
+    border: 1px solid var(--geo-line);
+    border-radius: 10px;
+}
+[data-testid="stExpander"] summary { font-weight: 620; }
+[data-testid="stMetric"] {
+    background: var(--geo-soft);
+    border-radius: 8px;
+    padding: .65rem .75rem;
+}
+[data-testid="stFileUploaderDropzone"] {
+    background: var(--geo-paper);
+    border: 1px dashed #829e91;
+    border-radius: 9px;
+}
+[data-testid="stChatInput"] {
+    border: 1px solid #a6b9af;
+    border-radius: 12px;
+    background: white;
+}
+[data-testid="stChatInput"]:focus-within { border-color: var(--geo-green); }
+.agent-box { padding: 6px 10px; border-radius: 999px; border: 1px solid var(--geo-line); font-size: .75em; margin: 2px; display: inline-block; }
+.agent-active { background: #dff1eb; color: var(--geo-green); font-weight: 700; }
+.agent-inactive { background: var(--geo-soft); color: var(--geo-muted); }
+.geo-card { background: var(--geo-soft); padding: 15px; border-radius: 8px; border-left: 4px solid var(--geo-green); }
+.thought-process { background: var(--geo-soft); border-left: 3px solid #78928e; padding: 10px 15px; font-family: ui-monospace, monospace; }
+.thought-item { margin-bottom: 5px; }
+.legend-row { display: flex; align-items: center; border-bottom: 1px solid var(--geo-line); padding: 5px 0; }
+.legend-img { width: 40px; height: 30px; object-fit: cover; border-radius: 6px; margin-right: 10px; }
+
+@media (max-width: 640px) {
+    [data-testid="stMainBlockContainer"] { padding: 1.1rem .85rem 2rem; }
+    .workspace-hero { flex-direction: column; align-items: flex-start; min-height: auto; padding: 1.15rem; }
+    [data-testid="stChatMessage"] { padding: .7rem; }
+}

@@ -31,6 +31,7 @@ from html.parser import HTMLParser
 import json
 import re
 from agent_modeling.errors import FileValidationError
+from agent_modeling.documents.chunking import build_extraction_units
 
 
 def decode_text(data):
@@ -155,6 +156,11 @@ def parse_simple(path):
         parser.close()
         parser.flush("table" if parser.table_depth else "paragraph")
         return parser.blocks, {"encoding": encoding}
+    return parse_text_blocks(text), {"encoding": encoding}
+
+
+def parse_text_blocks(text, *, line_offset=0):
+    """Parse plain or Markdown text with the same rules as uploaded text files."""
     lines, blocks, buffer, start = text.splitlines(), [], [], 1
     headings = []
 
@@ -162,8 +168,8 @@ def parse_simple(path):
         nonlocal buffer
         if buffer:
             block = _base_block(kind, "\n".join(buffer), "python",
-                                start_line=start, end_line=start + len(buffer) - 1,
-                                locator="rendered_text" if path.suffix.lower() in {".html", ".htm"} else "source_text")
+                                start_line=line_offset + start, end_line=line_offset + start + len(buffer) - 1,
+                                locator="source_text")
             block["section_path"] = list(headings)
             blocks.append(block)
             buffer = []
@@ -187,24 +193,51 @@ def parse_simple(path):
             continue
         match = re.match(r"^(#{1,6})\s+(.+)$", line)
         chinese_heading = re.match(r"^第[一二三四五六七八九十百零〇\d]+[章节篇].{0,100}$", line.strip())
+        numbered_heading = re.match(r"^(\d+(?:\.\d+)*)(?:[、.]\s*|\s+)([^\d\s、.，。！？；]{1}[^。！？；]{0,78})$",
+                                    line.strip())
+        if numbered_heading and re.match(r"^(?:[mM](?:\b|[²³])|米|厘米|毫米|千米|°|%)", numbered_heading[2]):
+            numbered_heading = None
         table = (index + 1 < len(lines) and "|" in line
                  and re.match(r"^\s*\|?\s*:?-{3,}", lines[index + 1]))
-        if match or chinese_heading:
+        if match or chinese_heading or numbered_heading:
             flush()
-            level, title = (len(match[1]), match[2]) if match else (2 if "节" in line else 1, line.strip())
+            if match:
+                level, title = len(match[1]), match[2]
+            elif chinese_heading:
+                level, title = (2 if "节" in line else 1), line.strip()
+            else:
+                level, title = numbered_heading[1].count(".") + 1, line.strip()
             headings = headings[:level - 1] + [title]
-            block = _base_block("heading", title, "python", start_line=index + 1, end_line=index + 1)
+            block = _base_block("heading", title, "python", start_line=line_offset + index + 1,
+                                end_line=line_offset + index + 1)
             block.update(level=level, section_path=list(headings))
             blocks.append(block)
         elif table:
             flush()
             table_start, table_lines = index + 1, [line, lines[index + 1]]
+            if blocks:
+                previous = blocks[-1]
+                if (previous["type"] == "paragraph" and "\n" not in previous["text"]
+                        and previous["source"]["end_line"] >= line_offset + table_start - 2
+                        and re.match(r"^\s*(?:表\s*[0-9一二三四五六七八九十]|Table\s+\d)", previous["text"], re.I)):
+                    table_lines.insert(0, blocks.pop()["text"])
+                    table_start = previous["source"]["start_line"] - line_offset
             index += 2
             while index < len(lines) and "|" in lines[index] and lines[index].strip():
                 table_lines.append(lines[index])
                 index += 1
+            note_start = index + 1 if index < len(lines) and not lines[index].strip() else index
+            footnotes = []
+            while note_start < len(lines) and re.match(r"^\s*(?:注(?:释)?|单位|来源|备注)\s*[：:]", lines[note_start]):
+                footnotes.append(lines[note_start])
+                note_start += 1
+            if footnotes:
+                table_lines.extend(footnotes)
+                index = note_start
             block = _base_block("table", "\n".join(table_lines), "python",
-                                start_line=table_start, end_line=index)
+                                start_line=line_offset + table_start, end_line=line_offset + index)
+            if footnotes:
+                block["footnotes"] = "\n".join(footnotes)
             block["section_path"] = list(headings)
             blocks.append(block)
             continue
@@ -216,7 +249,7 @@ def parse_simple(path):
             buffer.append(line)
         index += 1
     flush("code" if fence else "paragraph")
-    return blocks, {"encoding": encoding}
+    return blocks
 
 
 import os
@@ -309,31 +342,25 @@ def render_document(document):
     return "\n\n".join(parts)
 
 
-def build_extraction_units(documents, max_chars=6000):
-    """Pack source blocks; keep tables atomic and repeat locators on long prose."""
-    units, pending, size = [], [], 0
-    for document in documents:
-        for block in document["blocks"]:
-            if not block["text"].strip():
-                continue
-            heading = " / ".join(block.get("section_path", []))
-            prefix = f"报告：{document['name']}\n章节：{heading}\n[block_id={block['block_id']}]\n"
-            body = block["text"]
-            if block.get("footnotes") and block["footnotes"] not in body:
-                body += "\n" + block["footnotes"]
-            # Never fragment a table or sever its merged-cell HTML.
-            pieces = [body] if block["type"] == "table" else [body[i:i + max_chars] for i in range(0, len(body), max_chars)]
-            for piece in pieces:
-                entry = prefix + piece
-                if pending and size + len(entry) > max_chars:
-                    units.append("\n\n".join(pending))
-                    pending, size = [], 0
-                pending.append(entry)
-                size += len(entry) + 2
-        if pending:
-            units.append("\n\n".join(pending))
-            pending, size = [], 0
-    return units
+def plain_text_documents(text):
+    """Assign deterministic, line-based locators to text submitted without files."""
+    if not text.strip():
+        return []
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    documents = []
+    name, body_start = "当前文本", 0
+    boundaries = list(re.finditer(r"(?m)^--- ([^\r\n]+) ---[ \t]*\r?\n", text))
+    for index, boundary in enumerate([*boundaries, None]):
+        body_end = boundary.start() if boundary else len(text)
+        blocks = parse_text_blocks(text[body_start:body_end], line_offset=text.count("\n", 0, body_start))
+        if blocks:
+            document_id = digest if not boundaries else f"{digest}_{index}"
+            for number, block in enumerate(blocks):
+                block["block_id"] = f"{document_id}_b{number + 1:05d}"
+            documents.append({"name": name, "document_id": document_id, "blocks": blocks})
+        if boundary:
+            name, body_start = boundary[1], boundary.end()
+    return documents
 
 
 from dataclasses import asdict
@@ -382,6 +409,8 @@ def parse_document(path, *, cache_dir=None, options=None, mineru_runner=None):
     fingerprint = {"schema": SCHEMA_VERSION, "options": asdict(options), "suffix": path.suffix.lower(),
                    "name": path.name, "mineru": _package_version("mineru"),
                    "cache_revision": os.getenv("DOCUMENT_PARSER_CACHE_REVISION", "1")}
+    if path.suffix.lower() in {".txt", ".md", ".markdown", ".json"}:
+        fingerprint["text_structure_revision"] = 2
     cache_key = hashlib.sha256((digest + json.dumps(fingerprint, sort_keys=True)).encode()).hexdigest()
     root = Path(cache_dir) if cache_dir is not None else _default_cache_root(path, cache_key)
     target = root / cache_key

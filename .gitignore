@@ -24,6 +24,7 @@ Thumbs.db
 
 # Runtime and generated outputs
 temp/
+/tmp/
 output/
 runtime/
 run/
@@ -44,6 +45,12 @@ experiments/output/
 *.csv
 *.docx
 *.pdf
+
+# Source images required by the reproducible thesis figure builders.
+!/research_figures/figure6/figure6_source.png
+!/research_figures/figure6/zhejiang_map.jpeg
+!/research_figures/figure6/hangzhou_map.jpeg
+!/research_figures/figure10/figure10_source.png
 
 # Local model artifacts and machine-specific settings
 *.pt

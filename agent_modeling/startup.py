@@ -32,9 +32,8 @@ class LazyEngine:
         return inspect_task(self.task_store, task_id, session_id)
 
     def cancel(self, task_id, *, session_id):
-        from agent_modeling.execution import cancel_job
-        background_cancelled = cancel_job(task_id, session_id)
-        return self.task_store.cancel(task_id, session_id) or background_cancelled
+        from agent_modeling.execution import request_task_cancellation
+        return request_task_cancellation(self.task_store, task_id, session_id)
 
     def resume(self, *args, **kwargs):
         return self._get_engine().resume(*args, **kwargs)

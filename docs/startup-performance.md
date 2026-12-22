@@ -14,7 +14,7 @@
 | 数据库健康检查 | 每次重跑新建 store 并检查连接 | 每个浏览器会话复用 store；健康检查间隔 30 秒 |
 | 空会话清理 | 每次重跑执行 DELETE | 首屏跳过；后续重跑时按 60 秒间隔执行 |
 | SQLite 任务列表 | 列表查询后每条任务再连接读取 | 一次读取，会话隔离及版本字段保持一致 |
-| 开发文件监听 | 包含生成目录及 vendored 模型目录 | 排除 runtime、tmp、outputs、output、PEACE/dependencies 和 .git |
+| 开发文件监听 | 包含生成目录及 vendored 模型目录 | 排除 runtime、tmp、research_figures、PEACE/dependencies 和 .git |
 
 MySQL 连接本身仍按操作创建和关闭，不跨线程共享连接。
 `DB_CONNECT_TIMEOUT=5` 限制单次连接建立的等待时间，不是整页或 SQL 查询的总超时。

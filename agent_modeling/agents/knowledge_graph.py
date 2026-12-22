@@ -3,8 +3,6 @@ import os
 import time
 import io
 import base64
-import re
-import json
 import logging
 import networkx as nx
 import matplotlib
@@ -20,6 +18,7 @@ from langchain_core.prompts import ChatPromptTemplate
 from langchain_community.chat_models import ChatTongyi
 from agent_modeling.execution import invoke_model, invoke_tool, check_cancelled, worker_count, submit
 from langchain_core.messages import SystemMessage, HumanMessage
+from agent_modeling.model_output import extract_json_object
 from langgraph.graph import StateGraph, START, END
 import concurrent.futures  # === 🚀 新增：导入多线程支持 ===
 
@@ -156,22 +155,12 @@ class KnowledgeGraphAgent:
                         fallback_sys = system_msg + "\n【格式要求】请严格输出纯JSON格式数据，包含 nodes 和 edges 列表，绝不能输出Markdown格式或其他解释性废话。\n" + json_template
                         raw_res = invoke_model(self.llm,
                             [SystemMessage(content=fallback_sys), HumanMessage(content=f"文本片段：\n{chunk}")], name="kg.extract", model_name=self.model_name)
-                        content = raw_res.content
-
-                        # 洗脱 DeepSeek-R1 的思维链
-                        content = re.sub(r'<think>.*?</think>', '', content, flags=re.DOTALL).strip()
-                        content = re.sub(r'^```json|^```|```$', '', content, flags=re.IGNORECASE | re.MULTILINE).strip()
-
-                        match = re.search(r"\{[\s\S]*\}", content)
-                        if match:
-                            data = json.loads(match.group())
-                            result = KnowledgeGraphData(**data)
-                            if result:
-                                if result.nodes: chunk_nodes.extend(result.nodes)
-                                if result.edges: chunk_edges.extend(result.edges)
-                            break
-                        else:
-                            raise ValueError("JSON not found.")
+                        data = extract_json_object(raw_res.content, missing_message="JSON not found.")
+                        result = KnowledgeGraphData(**data)
+                        if result:
+                            if result.nodes: chunk_nodes.extend(result.nodes)
+                            if result.edges: chunk_edges.extend(result.edges)
+                        break
 
                 except Exception:
                     logger.warning(

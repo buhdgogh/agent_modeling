@@ -3,6 +3,7 @@ import time
 import hashlib
 import logging
 from importlib.util import find_spec
+from pathlib import Path
 import streamlit as st
 import streamlit.components.v1 as components
 import html
@@ -112,6 +113,8 @@ def render_execution_details(result, key):
         cols = st.columns(4)
         cols[0].metric("累计执行用时", f"{metrics.get('wall_duration_ms', 0) / 1000:.1f} 秒")
         cols[1].metric("模型调用", metrics.get("model_calls", 0))
+        if metrics.get("model_retries"):
+            cols[1].caption(f"其中 {metrics['model_retries']} 次为接口重试")
         cols[2].metric("已记录 Token", metrics.get("input_tokens", 0) + metrics.get("output_tokens", 0))
         cost = metrics.get("total_cost")
         cols[3].metric("模型估算费用", f"{cost:.6f} {metrics.get('currency') or ''}" if cost is not None else "未完整计价")
@@ -152,7 +155,15 @@ def poll_active_task():
         events = engine.task_store.events(active["task_id"])
         if events:
             latest = events[-1]
-            st.caption(f"当前步骤：{latest['name']} · {latest['status']}")
+            labels = {"workflow": "执行分析", "pin_inputs": "准备资料", "parse_documents": "解析报告",
+                      "decider": "识别任务", "text_agent": "抽取报告信息", "image_agent": "识别图件",
+                      "borehole_text": "抽取报告信息", "borehole_image": "识别图件",
+                      "kg_agent": "构建知识图谱", "prepare_boreholes": "准备钻孔数据",
+                      "fusion": "融合图文资料", "validation": "校验结果", "spatial": "生成钻孔"}
+            statuses = {"started": "进行中", "success": "已完成", "failed": "失败",
+                        "interrupted": "等待确认", "cancelled": "已取消", "skipped": "已跳过"}
+            name, status = latest["name"], latest["status"]
+            st.caption(f"{labels.get(name, name)} · {statuses.get(status, status)}")
         return
     try:
         result = job.result()
@@ -169,6 +180,16 @@ def poll_active_task():
         st.session_state.is_processing = False
         st.session_state.pending_prompt = None
         st.session_state.uploader_key += 1
+    st.rerun()
+
+
+def resume_task_in_background(engine, task, session_id, corrections):
+    task_id = task["task_id"]
+    launch_job(task_id, engine.resume, task_id=task_id, corrections=corrections,
+               session_id=session_id, expected_version=task["version"])
+    st.session_state.active_task = {"task_id": task_id, "session_id": session_id}
+    st.session_state.is_processing = True
+    st.session_state.pending_prompt = None
     st.rerun()
 
 
@@ -220,13 +241,8 @@ def render_native_confirmation(task, engine, session_id):
         if all(answer["action"] == "defer" for answer in answers) and not reason.strip():
             st.info("已保留当前待确认项，可稍后选择或在下方补充资料。")
             return
-        launch_job(task["task_id"], engine.resume, task_id=task["task_id"],
-                   corrections={"confirmation_answers": answers, "reason": reason},
-                   session_id=session_id, expected_version=task["version"])
-        st.session_state.active_task = {"task_id": task["task_id"], "session_id": session_id}
-        st.session_state.is_processing = True
-        st.session_state.pending_prompt = None
-        st.rerun()
+        resume_task_in_background(engine, task, session_id,
+                                  {"confirmation_answers": answers, "reason": reason})
 
 
 def render_task_controls(session_id):
@@ -238,9 +254,11 @@ def render_task_controls(session_id):
     tasks = engine.list_tasks(session_id)
     if not tasks:
         return
+    task_status = {"completed": "已完成", "awaiting_review": "待复核", "failed": "失败",
+                   "cancelled": "已取消", "running": "执行中"}
     with st.expander("任务记录与复核", expanded=any(t["status"] in {"awaiting_review", "failed"} for t in tasks)):
         task = st.selectbox("选择任务", tasks, format_func=lambda t:
-                            f"{t['task_id'][:8]} · 第{t['version']}版 · {t['status']}",
+                            f"{t['task_id'][:8]} · 第 {t['version']} 版 · {task_status.get(t['status'], t['status'])}",
                             key=f"review_task_{session_id}")
         task = engine.get_task(task["task_id"], session_id=session_id)
         snapshot = task.get("snapshot") or {}
@@ -256,13 +274,8 @@ def render_task_controls(session_id):
                         st.json(error["diagnostic"])
             if st.button("使用已保存报告重新解析", type="primary", width="stretch",
                          key=f"retry_parse_{task['task_id']}_{task['version']}", disabled=st.session_state.is_processing):
-                launch_job(task["task_id"], engine.resume, task_id=task["task_id"],
-                           corrections={"stage": "parse_documents", "reason": "使用已保存报告重新解析"},
-                           session_id=session_id, expected_version=task["version"])
-                st.session_state.active_task = {"task_id": task["task_id"], "session_id": session_id}
-                st.session_state.is_processing = True
-                st.session_state.pending_prompt = None
-                st.rerun()
+                resume_task_in_background(engine, task, session_id,
+                                          {"stage": "parse_documents", "reason": "使用已保存报告重新解析"})
         render_execution_details(snapshot, f"task_{task['task_id']}")
         if any(snapshot.get(field) is not None for field in
                ("final_text_info", "final_image_analysis", "final_kg", "final_boreholes")):
@@ -314,12 +327,7 @@ def render_task_controls(session_id):
             if mode == "替换报告并重新解析":
                 if reports:
                     corrections["document_paths"] = [save_uploaded_file(report, session_id, uuid.uuid4().hex) for report in reports]
-            launch_job(task["task_id"], engine.resume, task_id=task["task_id"], corrections=corrections,
-                       session_id=session_id, expected_version=task["version"])
-            st.session_state.active_task = {"task_id": task["task_id"], "session_id": session_id}
-            st.session_state.is_processing = True
-            st.session_state.pending_prompt = None
-            st.rerun()
+            resume_task_in_background(engine, task, session_id, corrections)
 
 # === 启动流程 ===
 HAS_INTERACTIVE = find_spec("streamlit_image_coordinates") is not None
@@ -360,147 +368,8 @@ if "pending_prompt" not in st.session_state: st.session_state.pending_prompt = N
 if "app_initialized" not in st.session_state:
     st.session_state.app_initialized = True
 
-# === UI theme: professional geological workspace ===
-st.markdown("""
-<style>
-    :root {
-        --geo-ink: #172b2d;
-        --geo-muted: #637779;
-        --geo-line: #dce6e3;
-        --geo-soft: #f3f7f5;
-        --geo-panel: #ffffff;
-        --geo-green: #176b5b;
-        --geo-green-dark: #105247;
-        --geo-sand: #c98b3c;
-        --geo-blue: #3e7086;
-    }
-    .stApp { background: #f7faf8; color: var(--geo-ink); }
-    [data-testid="stAppViewContainer"] > .main {
-        background:
-          radial-gradient(circle at 92% 2%, rgba(23,107,91,.07), transparent 25rem),
-          #f7faf8;
-    }
-    [data-testid="stMainBlockContainer"] {
-        max-width: 1180px;
-        padding-top: 1.4rem;
-        padding-bottom: 8rem;
-    }
-    #MainMenu, footer { visibility: hidden; }
-
-    /* Sidebar */
-    [data-testid="stSidebar"] {
-        background: #eef4f1;
-        border-right: 1px solid var(--geo-line);
-    }
-    [data-testid="stSidebarContent"] { padding-top: .65rem; }
-    .sidebar-brand {
-        display: flex; align-items: center; gap: .8rem;
-        padding: .7rem .35rem 1rem;
-    }
-    .brand-mark {
-        display: grid; place-items: center; width: 42px; height: 42px;
-        border-radius: 13px; background: var(--geo-green); color: white;
-        font-size: 1.35rem; box-shadow: 0 8px 20px rgba(23,107,91,.18);
-    }
-    .brand-name { color: var(--geo-ink); font-weight: 750; font-size: 1.05rem; }
-    .brand-subtitle { color: var(--geo-muted); font-size: .73rem; margin-top: .1rem; }
-    .section-label {
-        color: #54706d; font-size: .72rem; font-weight: 750;
-        letter-spacing: .08em; text-transform: uppercase; margin: .25rem 0 .45rem;
-    }
-    [data-testid="stSidebar"] hr { margin: .8rem 0; border-color: var(--geo-line); }
-    [data-testid="stSidebar"] button {
-        border-radius: 10px !important; min-height: 2.45rem;
-        border-color: #d5e1dd !important; box-shadow: none !important;
-    }
-    [data-testid="stSidebar"] button[kind="primary"] {
-        background: var(--geo-green) !important; border-color: var(--geo-green) !important;
-    }
-    [data-testid="stSidebar"] button[kind="secondary"] { justify-content: flex-start !important; }
-    [data-testid="stSidebar"] button[kind="secondary"] p {
-        font-size: .88rem; margin: 0 !important; text-align: left !important;
-    }
-
-    /* Page header and empty state */
-    .workspace-hero {
-        background: rgba(255,255,255,.92); border: 1px solid var(--geo-line);
-        border-radius: 18px; padding: 1.2rem 1.35rem; margin-bottom: 1.1rem;
-        box-shadow: 0 8px 28px rgba(31,65,60,.055);
-        display: flex; justify-content: space-between; align-items: center; gap: 1rem;
-    }
-    .workspace-eyebrow { color: var(--geo-green); font-size: .72rem; font-weight: 800; letter-spacing: .09em; }
-    .workspace-title { color: var(--geo-ink); font-size: 1.45rem; font-weight: 760; margin: .2rem 0; }
-    .workspace-subtitle { color: var(--geo-muted); font-size: .84rem; }
-    .hero-meta { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .45rem; }
-    .meta-pill {
-        background: var(--geo-soft); border: 1px solid var(--geo-line); color: #42615f;
-        padding: .34rem .62rem; border-radius: 999px; font-size: .72rem; white-space: nowrap;
-    }
-    .empty-panel {
-        padding: 2.4rem 1rem 1.35rem; text-align: center;
-        color: var(--geo-muted);
-    }
-    .empty-icon {
-        width: 58px; height: 58px; display: grid; place-items: center; margin: 0 auto .85rem;
-        background: #e5f0ec; color: var(--geo-green); border-radius: 18px; font-size: 1.65rem;
-    }
-    .empty-title { color: var(--geo-ink); font-weight: 750; font-size: 1.15rem; margin-bottom: .35rem; }
-    .starter-card {
-        min-height: 112px; background: white; border: 1px solid var(--geo-line);
-        border-radius: 14px; padding: 1rem; color: var(--geo-muted); font-size: .8rem;
-        box-shadow: 0 5px 18px rgba(31,65,60,.04);
-    }
-    .starter-card strong { display:block; color: var(--geo-ink); font-size: .9rem; margin: .35rem 0; }
-
-    /* Chat and result surfaces */
-    [data-testid="stChatMessage"] {
-        background: white; border: 1px solid var(--geo-line); border-radius: 15px;
-        padding: .85rem 1rem; margin-bottom: .7rem;
-        box-shadow: 0 4px 16px rgba(31,65,60,.035);
-    }
-    [data-testid="stChatMessage"] [data-testid="stChatMessageAvatarUser"] {
-        background: #e8eeec; color: var(--geo-ink);
-    }
-    [data-testid="stChatMessage"] [data-testid="stChatMessageAvatarAssistant"] {
-        background: #dceee8; color: var(--geo-green-dark);
-    }
-    [data-testid="stExpander"] {
-        background: rgba(255,255,255,.85); border: 1px solid var(--geo-line);
-        border-radius: 12px !important; overflow: hidden;
-    }
-    [data-testid="stMetric"] {
-        background: var(--geo-soft); border: 1px solid var(--geo-line);
-        border-radius: 12px; padding: .7rem .85rem;
-    }
-    [data-testid="stDataFrame"] { border: 1px solid var(--geo-line); border-radius: 12px; overflow: hidden; }
-    [data-testid="stFileUploaderDropzone"] {
-        background: rgba(255,255,255,.65); border: 1px dashed #9ebbb3; border-radius: 12px;
-    }
-    [data-testid="stStatusWidget"] { border-color: var(--geo-line); border-radius: 12px; }
-    .agent-box { padding: 6px 10px; border-radius: 999px; border: 1px solid var(--geo-line); text-align: center; font-size: .75em; margin:2px; display:inline-block; }
-    .agent-active { background: #dff1eb; color: var(--geo-green-dark); border-color: #88bbae; font-weight: 700; }
-    .agent-inactive { background: var(--geo-soft); color: #8a9998; }
-    .geo-card { background: #eef7f4; padding: 15px; border-radius: 12px; border-left: 4px solid var(--geo-green); margin-top: 10px; font-size: .95em; line-height: 1.6; }
-    .thought-process { background: #f3f7f5; border-left: 3px solid #78928e; padding: 10px 15px; margin: 10px 0; border-radius: 0 8px 8px 0; font-family: ui-monospace, monospace; font-size: .84em; color: #48615f; }
-    .thought-item { margin-bottom: 5px; }
-    .legend-row { display: flex; align-items: center; margin-bottom: 5px; border-bottom: 1px solid var(--geo-line); padding: 5px 0; }
-    .legend-img { width: 40px; height: 30px; object-fit: cover; border-radius: 6px; margin-right: 10px; border:1px solid var(--geo-line); }
-
-    /* Composer */
-    [data-testid="stBottom"] > div { background: linear-gradient(transparent, #f7faf8 26%) !important; padding-bottom: .75rem !important; }
-    [data-testid="stChatInput"] {
-        border: 1px solid #bfd0cb !important; border-radius: 15px !important;
-        background: white !important; box-shadow: 0 10px 30px rgba(31,65,60,.11) !important;
-    }
-    [data-testid="stChatInput"]:focus-within { border-color: var(--geo-green) !important; }
-    @media (max-width: 760px) {
-        [data-testid="stMainBlockContainer"] { padding: .75rem .7rem 7rem; }
-        .workspace-hero { align-items: flex-start; flex-direction: column; padding: 1rem; }
-        .hero-meta { justify-content: flex-start; }
-        .workspace-title { font-size: 1.2rem; }
-    }
-</style>
-""", unsafe_allow_html=True)
+st.markdown(f"<style>{Path(__file__).with_name('workspace.css').read_text(encoding='utf-8')}</style>",
+            unsafe_allow_html=True)
 
 
 def safe_get(obj, key):
@@ -1127,43 +996,39 @@ with st.sidebar:
             st.rerun()
         st.error("新建会话失败，请检查数据库连接。")
 
-    if st.button(
-        "↻ 清空并重新开始",
-        type="secondary",
-        width="stretch",
-        disabled=st.session_state.is_processing,
-        help="删除当前会话全部历史、运行状态和上传缓存，此操作不可撤销。"
-    ):
-        if cur_sid is not None:
-            checkpoint_cleared = True
-            if st.session_state.master_agent:
-                try:
-                    st.session_state.master_agent.reset_thread(cur_sid)
-                except Exception:
-                    checkpoint_cleared = False
-                    logger.exception("Failed to reset checkpoint for session %s", cur_sid)
-            cleared = (
-                db.clear_session_history(cur_sid, reset_title=True)
-                if checkpoint_cleared else False
-            )
-            if cleared and checkpoint_cleared:
-                try:
-                    clear_session_workspace(cur_sid)
-                except Exception:
-                    logger.exception("Failed to clear workspace for session %s", cur_sid)
-                for state_key in list(st.session_state.keys()):
-                    if state_key.startswith(("last_region_", "legends_cache_", "last_coords_")):
-                        del st.session_state[state_key]
-                st.session_state.uploader_key += 1
-                st.session_state.is_processing = False
-                st.session_state.pending_prompt = None
-                st.toast("当前会话已清空，可以重新开始。", icon="✅")
-                st.rerun()
-            else:
-                st.error("会话未能完全重置，请检查数据库连接或运行日志。")
+    with st.popover("管理当前会话", width="stretch", disabled=st.session_state.is_processing):
+        st.caption("清空会永久删除当前会话中的消息、任务和上传文件。")
+        if st.button("确认清空", key="confirm_clear_session", disabled=st.session_state.is_processing):
+            if cur_sid is not None:
+                checkpoint_cleared = True
+                if st.session_state.master_agent:
+                    try:
+                        st.session_state.master_agent.reset_thread(cur_sid)
+                    except Exception:
+                        checkpoint_cleared = False
+                        logger.exception("Failed to reset checkpoint for session %s", cur_sid)
+                cleared = (
+                    db.clear_session_history(cur_sid, reset_title=True)
+                    if checkpoint_cleared else False
+                )
+                if cleared and checkpoint_cleared:
+                    try:
+                        clear_session_workspace(cur_sid)
+                    except Exception:
+                        logger.exception("Failed to clear workspace for session %s", cur_sid)
+                    for state_key in list(st.session_state.keys()):
+                        if state_key.startswith(("last_region_", "legends_cache_", "last_coords_")):
+                            del st.session_state[state_key]
+                    st.session_state.uploader_key += 1
+                    st.session_state.pop(f"task_prompt_{cur_sid}", None)
+                    st.session_state.is_processing = False
+                    st.session_state.pending_prompt = None
+                    st.toast("当前会话已清空，可以重新开始。", icon="✅")
+                    st.rerun()
+                else:
+                    st.error("会话未能完全重置，请检查数据库连接或运行日志。")
 
     st.divider()
-    st.markdown('<div class="section-label">AI ENGINE</div>', unsafe_allow_html=True)
     model_options = ["qwen-max", "qwen-plus", "deepseek-r1"]
     selected_model = st.selectbox(
         "任务执行模型",
@@ -1187,31 +1052,60 @@ with st.sidebar:
                 st.error(public_error_message(wrapped))
     st.divider()
 
-    st.markdown('<div class="section-label">RECENT SESSIONS</div>', unsafe_allow_html=True)
+    st.markdown('**会话历史**')
     if not display_sessions:
         st.caption("暂无历史会话")
-    for s in display_sessions:
+    search = st.text_input("搜索会话", placeholder="输入会话标题", key="session_search") if len(display_sessions) > 5 else ""
+    matching_sessions = [s for s in display_sessions if search.strip().casefold() in str(s["title"]).casefold()]
+    if search.strip() and not matching_sessions:
+        st.caption("没有匹配的会话")
+    for s in matching_sessions:
         col1, col2 = st.columns([8.5, 1.5])
         with col1:
             is_active = (cur_sid == s['id'])
-            prefix = "● " if is_active else "○ "
-            if st.button(f"{prefix}{s['title']}", key=f"s_{s['id']}", width="stretch", disabled=st.session_state.is_processing):
-                st.session_state.current_session_id = s['id']
+            if st.button(str(s["title"]), key=f"s_{s['id']}", width="stretch",
+                         type="primary" if is_active else "tertiary",
+                         disabled=st.session_state.is_processing or is_active):
+                st.session_state.current_session_id = s["id"]
+                st.session_state.uploader_key += 1
                 st.rerun()
         with col2:
-            if st.button("🗑️", key=f"del_{s['id']}", help="删除此会话", width="stretch", disabled=st.session_state.is_processing):
-                if st.session_state.master_agent:
-                    st.session_state.master_agent.reset_thread(s['id'])
-                db.delete_session(s['id'])
-                try:
-                    clear_session_workspace(s['id'])
-                except Exception:
-                    logger.exception("Failed to delete workspace for session %s", s['id'])
-                if cur_sid == s['id']: st.session_state.current_session_id = None
-                st.rerun()
-    st.divider()
+            with st.popover("···", help="管理此会话", disabled=st.session_state.is_processing):
+                st.caption("删除此会话及其保存的数据。")
+                if st.button("确认删除", key=f"del_{s['id']}", disabled=st.session_state.is_processing):
+                    if st.session_state.master_agent:
+                        st.session_state.master_agent.reset_thread(s['id'])
+                    db.delete_session(s['id'])
+                    try:
+                        clear_session_workspace(s['id'])
+                    except Exception:
+                        logger.exception("Failed to delete workspace for session %s", s['id'])
+                    if cur_sid == s["id"]:
+                        st.session_state.current_session_id = None
+                        st.session_state.uploader_key += 1
+                    st.rerun()
+current_title = "新建地质分析"
+if cur_sid is None:
+    current_title = "新建地质分析"
+else:
+    for s in display_sessions:
+        if s['id'] == cur_sid:
+            current_title = s['title']
+            break
 
-    st.markdown('<div class="section-label">DATA WORKSPACE</div>', unsafe_allow_html=True)
+safe_title = html.escape(str(current_title))
+safe_model = html.escape(str(selected_model))
+st.markdown(f"""
+<section class="workspace-hero">
+  <div>
+    <p class="workspace-eyebrow">地质分析工作台</p>
+    <h1 class="workspace-title">{safe_title}</h1>
+  </div>
+  <span class="meta-pill">模型 · {safe_model}</span>
+</section>
+""", unsafe_allow_html=True)
+
+with st.expander("任务资料", expanded=not msgs):
     uploaded_files = st.file_uploader(
         "拖入地质报告、图件或空间数据", type=["txt", "md", "markdown", "json", "html", "htm", "doc", "docx", "pdf", "jpg", "png", "csv", "tif", "tiff", "shp", "shx", "dbf", "prj", "cpg"],
         accept_multiple_files=True, label_visibility="collapsed", key=f"file_uploader_{st.session_state.uploader_key}",
@@ -1235,72 +1129,41 @@ with st.sidebar:
 
             if fname.lower().endswith(('.jpg', '.png')):
                 image_paths.append(save_path)
-                st.image(save_path, width="stretch")
             elif fname.lower().endswith(('.shp', '.tif', '.tiff')):
                 file_paths.append(save_path)
-                st.success(f"🗺️ 空间数据就绪: {fname}")
+                st.caption(f"空间数据 · {fname}")
             elif fname.lower().endswith(('.shx', '.dbf', '.prj', '.cpg')):
-                st.caption(f"🔧 SHP辅助文件: {fname} (已归档)")
+                st.caption(f"SHP 配套文件 · {fname}")
             else:
                 file_paths.append(save_path)
-                st.success(f"📄 数据就绪: {fname}")
+                st.caption(f"资料 · {fname}")
                 if ext in DOCUMENT_SUFFIXES:
                     document_paths.append(save_path)
+        if image_paths and st.checkbox("预览已上传图件", key=f"preview_{st.session_state.uploader_key}"):
+            for path in image_paths:
+                st.image(path, caption=os.path.basename(path), width=300)
 
     image_path = image_paths[0] if image_paths else ""
-    file_path = file_paths[0] if file_paths else ""
 
-# ==========================================
-# 主界面聊天与逻辑
-# ==========================================
-current_title = "智能分析终端"
-if cur_sid is None:
-    current_title = "新建地质分析"
-else:
-    for s in display_sessions:
-        if s['id'] == cur_sid:
-            current_title = s['title']
-            break
+render_task_controls(cur_sid)
+composer_key = f"task_prompt_{cur_sid}"
 
-safe_title = html.escape(str(current_title))
-safe_model = html.escape(str(selected_model))
-file_count = len(image_paths) + len(file_paths)
-st.markdown(f"""
-<section class="workspace-hero">
-  <div>
-    <div class="workspace-eyebrow">GEOLOGICAL INTELLIGENCE WORKSPACE</div>
-    <div class="workspace-title">{safe_title}</div>
-    <div class="workspace-subtitle">报告解析、图件识别、知识融合与虚拟钻孔生成</div>
-  </div>
-  <div class="hero-meta">
-    <span class="meta-pill">模型 · {safe_model}</span>
-    <span class="meta-pill">文件 · {file_count}</span>
-    <span class="meta-pill">有状态会话 · 已启用</span>
-  </div>
-</section>
-""", unsafe_allow_html=True)
+def fill_task_draft(prompt):
+    st.session_state[composer_key] = prompt
 
-if not msgs:
-    st.markdown("""
-    <div class="empty-panel">
-      <div class="empty-icon">⌁</div>
-      <div class="empty-title">开始一次地质智能分析</div>
-      <div>在左侧添加数据，然后在底部输入任务；也可以直接进行地质知识问答。</div>
-    </div>
-    """, unsafe_allow_html=True)
-    starter_cols = st.columns(3)
-    starter_cards = [
-        ("▤", "解析地质报告", "抽取地层、年代、岩性、厚度与叠覆关系"),
-        ("◈", "识别地质图件", "检测图例、分割区域并匹配地层符号"),
-        ("⌖", "生成虚拟钻孔", "融合报告、图件、SHP 与 DEM 生成三维点云"),
-    ]
-    for col, (icon_text, title_text, desc_text) in zip(starter_cols, starter_cards):
-        with col:
-            st.markdown(
-                f'<div class="starter-card"><span>{icon_text}</span><strong>{title_text}</strong>{desc_text}</div>',
-                unsafe_allow_html=True
-            )
+if not msgs and not st.session_state.is_processing and ENV_API_KEY:
+    st.markdown("**选择一个任务起步**")
+    st.caption("点击填入草稿，检查资料和指令后再发送。")
+    starter_prompts = (
+        ("解析地质报告", "请从上传的地质报告中抽取地层名称、年代、岩性、厚度和上下覆关系，并标明来源。"),
+        ("识别地质图件", "请识别上传图件的图例和地图区域，整理地层名称与对应符号。"),
+        ("生成虚拟钻孔", "请结合上传的报告、图件和空间数据生成虚拟钻孔，列出需要我确认的问题。"),
+    )
+    with st.container(key="task_starters"):
+        for col, (label, draft) in zip(st.columns(3), starter_prompts):
+            col.button(label, key=f"starter_{label}", width="stretch", on_click=fill_task_draft, args=(draft,))
 
+latest_result = next((item for item in reversed(msgs) if item.get("result_state") and item.get("decision")), None)
 for msg in msgs:
     avatar_icon = "👤" if msg["role"] == "user" else "✨"
 
@@ -1319,8 +1182,8 @@ for msg in msgs:
                         st.caption(f"📄 {os.path.basename(p)}")
         st.markdown(msg["content"])
         if msg.get("result_state") and msg.get("decision"):
-            with st.expander("📊 结果数据面板",
-                             expanded=msg["decision"] in {"generate_boreholes", "analyze_image", "extract_text_info", "build_kg"}):
+            with st.expander("分析成果",
+                             expanded=msg is latest_result and msg["decision"] in {"generate_boreholes", "analyze_image", "extract_text_info", "build_kg"}):
                 img_p = None
                 if f_path and msg["decision"] == "analyze_image":
                     for p in f_path.split("|"):
@@ -1328,105 +1191,72 @@ for msg in msgs:
                             img_p = p;
                             break
                 render_analysis_result(msg["decision"], msg["result_state"], image_path=img_p, msg_id=msg.get("id"))
-            # Monitoring panel
-            if msg.get("result_state"):
-                render_execution_details(msg["result_state"], str(msg.get("id", "history")))
-                rs = msg["result_state"]
-                has_monitoring = any(k in rs for k in ["node_statuses", "overall_confidence", "conflicts_detected", "backtrack_history"])
-                if has_monitoring:
-                    with st.expander("📈 执行监控面板", expanded=False):
-                        # Node timing
-                        node_statuses = rs.get("node_statuses", {})
-                        if node_statuses:
-                            st.caption("**节点耗时**")
-                            for name, ns in node_statuses.items():
-                                dur = ns.get("duration_ms", 0)
-                                status = ns.get("status", "?")
-                                icon = "✅" if status == "success" else "❌" if status == "failed" else "⏳"
-                                model = ns.get("model") or "rule/runtime"
-                                retries = ns.get("retry_count", 0)
-                                error_suffix = f" · {ns.get('error_code')}" if ns.get("error_code") else ""
-                                st.text(
-                                    f"{icon} {name}: {dur:.0f}ms · {model} · retries={retries}{error_suffix}"
-                                )
+            rs = msg["result_state"]
+            with st.expander("执行详情"):
+                render_execution_details(rs, str(msg.get("id", "history")))
+                # Node timing
+                node_statuses = rs.get("node_statuses", {})
+                if node_statuses:
+                    st.caption("**节点耗时**")
+                    for name, ns in node_statuses.items():
+                        dur = ns.get("duration_ms", 0)
+                        status = ns.get("status", "?")
+                        icon = "✅" if status == "success" else "❌" if status == "failed" else "⏳"
+                        model = ns.get("model") or "rule/runtime"
+                        retries = ns.get("retry_count", 0)
+                        error_suffix = f" · {ns.get('error_code')}" if ns.get("error_code") else ""
+                        st.text(
+                            f"{icon} {name}: {dur:.0f}ms · {model} · retries={retries}{error_suffix}"
+                        )
 
-                        # Confidence scores
-                        conf_cols = st.columns(4)
-                        conf_fields = [
-                            ("文本置信度", "text_extraction_confidence"),
-                            ("图例置信度", "image_extraction_confidence"),
-                            ("融合置信度", "fusion_confidence"),
-                            ("综合置信度", "overall_confidence"),
-                        ]
-                        for i, (label, key) in enumerate(conf_fields):
-                            val = rs.get(key, None)
-                            if val is not None:
-                                color = "green" if val >= 0.7 else "orange" if val >= 0.4 else "red"
-                                conf_cols[i].metric(label, f"{val:.2f}")
+                # Confidence scores
+                conf_cols = st.columns(4)
+                conf_fields = [
+                    ("文本置信度", "text_extraction_confidence"),
+                    ("图例置信度", "image_extraction_confidence"),
+                    ("融合置信度", "fusion_confidence"),
+                    ("综合置信度", "overall_confidence"),
+                ]
+                for i, (label, key) in enumerate(conf_fields):
+                    val = rs.get(key, None)
+                    if val is not None:
+                        conf_cols[i].metric(label, f"{val:.2f}")
 
-                        # Task routing log
-                        routings = rs.get("task_routing_log", [])
-                        if routings:
-                            st.caption(f"**🧭 模型调度决策 ({len(routings)} 项)**")
-                            for r in routings:
-                                st.text(f"  {r.get('task', '?')} → {r.get('selected_model', '?')} ({r.get('reason', '?')})")
+                # Task routing log
+                routings = rs.get("task_routing_log", [])
+                if routings:
+                    st.caption(f"**🧭 模型调度决策 ({len(routings)} 项)**")
+                    for r in routings:
+                        st.text(f"  {r.get('task', '?')} → {r.get('selected_model', '?')} ({r.get('reason', '?')})")
 
-                        # Conflicts
-                        conflicts = rs.get("conflicts_detected", [])
-                        if conflicts:
-                            st.caption(f"**⚠️ 冲突检测 ({len(conflicts)} 项)**")
-                            for c in conflicts:
-                                sev = c.get("severity", "?")
-                                sev_icon = "🔴" if sev == "high" else "🟡" if sev == "medium" else "🟢"
-                                st.text(f"{sev_icon} [{c.get('conflict_type', '?')}] {c.get('description', '?')}")
+                # Conflicts
+                conflicts = rs.get("conflicts_detected", [])
+                if conflicts:
+                    st.caption(f"**⚠️ 冲突检测 ({len(conflicts)} 项)**")
+                    for c in conflicts:
+                        sev = c.get("severity", "?")
+                        sev_icon = "🔴" if sev == "high" else "🟡" if sev == "medium" else "🟢"
+                        st.text(f"{sev_icon} [{c.get('conflict_type', '?')}] {c.get('description', '?')}")
 
-                        # Backtrack history
-                        bh = rs.get("backtrack_history", [])
-                        if bh:
-                            st.caption(f"**🔄 回溯历史 ({len(bh)} 次)**")
-                            for h in bh:
-                                st.text(h)
+                # Backtrack history
+                bh = rs.get("backtrack_history", [])
+                if bh:
+                    st.caption(f"**🔄 回溯历史 ({len(bh)} 次)**")
+                    for h in bh:
+                        st.text(h)
 
-                        execution_errors = rs.get("errors", [])
-                        if execution_errors:
-                            st.caption(f"**❌ 结构化错误 ({len(execution_errors)} 项)**")
-                            for item in execution_errors:
-                                st.text(
-                                    f"{item.get('node', '?')} · {item.get('code', 'UNKNOWN')} · "
-                                    f"{item.get('message', '')}"
-                                )
+                execution_errors = rs.get("errors", [])
+                if execution_errors:
+                    st.caption(f"**❌ 结构化错误 ({len(execution_errors)} 项)**")
+                    for item in execution_errors:
+                        st.text(
+                            f"{item.get('node', '?')} · {item.get('code', 'UNKNOWN')} · "
+                            f"{item.get('message', '')}"
+                        )
+
 
 poll_active_task()
-render_task_controls(cur_sid)
 
-# === 🚀 新增：隐形锚点与自动滚动 JS 逻辑 ===
-# 在渲染完所有历史消息后，立即注入一个隐形 DOM，并通知前端瞬间滚动到此位置
-st.markdown("<div id='chat-end-anchor'></div>", unsafe_allow_html=True)
-components.html("""
-<script>
-    // 延时 150ms 确保 Streamlit 大组件和图表完全挂载渲染完毕
-    setTimeout(function() {
-        const parentDoc = window.parent.document;
-        const anchor = parentDoc.getElementById('chat-end-anchor');
-        if (anchor) {
-            // 原生平滑滚动到这个锚点
-            anchor.scrollIntoView({ behavior: 'smooth', block: 'end' });
-        } else {
-            // 兜底方案：尝试找到主容器直接推到底部
-            const mainContainer = parentDoc.querySelector('.main') || parentDoc.querySelector('.stMainBlockContainer');
-            if (mainContainer) {
-                mainContainer.scrollTop = mainContainer.scrollHeight;
-            }
-        }
-    }, 150);
-</script>
-""", height=0, width=0)
-
-# ==========================================
-# 🌟 100%纯净原生的 ChatGPT 交互式底部聊天框
-# ==========================================
-
-# 利用原生机制捕获底层输入控制区
 if "bottom" in inspect.signature(st.container).parameters:
     bottom_ctrl = st.container(bottom=True)
 else:
@@ -1434,10 +1264,10 @@ else:
 
 with bottom_ctrl:
     if st.session_state.is_processing:
-        # 1. 任务执行状态：在底层聊天框正上方悬浮一个优雅的"停止生成"按钮
-        col1, col2, col3 = st.columns([3, 2, 3])
-        with col2:
-            if st.button("🛑 停止生成", type="secondary", width="stretch"):
+        status_col, action_col = st.columns([4, 1], vertical_alignment="center")
+        status_col.caption("正在执行任务")
+        with action_col:
+            if st.button("停止任务", type="secondary", width="stretch"):
                 active = st.session_state.get("active_task")
                 if active:
                     st.session_state.master_agent.cancel(active["task_id"], session_id=active["session_id"])
@@ -1447,13 +1277,12 @@ with bottom_ctrl:
                     st.session_state.pending_prompt = None
                 st.rerun()
 
-        # 显示一个被禁用(disabled)的聊天框，防止用户在执行期间重复发送指令
-        st.chat_input("⏳ 模型正在飞速计算中，请稍候...", disabled=True)
+        st.chat_input("任务结束后可继续输入", key=composer_key, disabled=True)
 
     else:
-        # 2. 正常闲置状态：使用 Streamlit 最原生的 st.chat_input
-        # 它自带回车发送、自适应多行文本输入、完美的移动端适配等全部高级特性！
-        if prompt := st.chat_input("✍️ 请在此输入地质勘探指令 (按回车发送)..."):
+        if not ENV_API_KEY:
+            st.caption("配置模型 API 密钥后即可提交任务。")
+        if prompt := st.chat_input("输入分析指令或地质问题", key=composer_key, disabled=not ENV_API_KEY):
             st.session_state.pending_prompt = prompt
             st.session_state.is_processing = True
             st.rerun()
