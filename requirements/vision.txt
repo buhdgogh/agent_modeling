@@ -1,0 +1,8 @@
+# Optional PEACE and YOLO detectors. Install requirements.txt first.
+# CPU/CUDA wheel selection is documented in the project README.
+torch==2.2.0
+torchvision==0.17.0
+ultralytics==8.3.0
+webcolors==25.10.0
+py-cpuinfo==9.0.0
+huggingface-hub==1.7.1
