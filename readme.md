@@ -45,7 +45,7 @@ python -m pip install -r requirements/vision.txt
 
 ## 代码与文档
 
-`app.py` 是入口，`agent_modeling/` 包含界面、Agent、文档解析、融合和空间计算，`PEACE/` 提供图件检测，`research_figures/` 保存论文配图。
+`app.py` 是入口，`agent_modeling/` 包含界面、Agent、文档解析、融合和空间计算，`PEACE/` 提供图件检测。实验资料与论文配图保存在本地，`research_figures/` 已加入 Git 忽略规则。
 
 详见[项目架构](docs/architecture.md)、[文本 Agent](docs/text-agent.md)和[启动性能](docs/startup-performance.md)。运行离线测试：
 
